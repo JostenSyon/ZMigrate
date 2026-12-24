@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Icona di ZMigrate (migrazione della scheda SD): due micro SD con una freccia dalla vecchia alla nuova, pixel art 64x64 ingrandita
-x4 = 256x256, sfondo trasparente. Stessa cornice e stile di Files e Toolbox. Solo libreria standard.
+"""Icona di ZMigrate (migrazione della scheda SD): una micro SD con due frecce bianche parallele e opposte, pixel art 64x64 ingrandita
+x4 = 256x256, sfondo trasparente, base appoggiata in basso. Solo libreria standard.
 Uso: make_icon.py FILE.png [accent] [kraft|accent]   kraft = scheda di cartone (tema chiaro), accent = nel colore accent (tema scuro)
       accent = nome ZyperOS (lime, green, ...), "#rrggbb" oppure "auto" (quello di sistema)."""
 import os, struct, sys, zlib

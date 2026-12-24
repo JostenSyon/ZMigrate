@@ -20,7 +20,18 @@ static void pad_open(int idx) {
         char g[40];
         SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(idx), g, sizeof g);
         fprintf(stderr, "pad: '%s' (%s) non ha una mappatura\n", SDL_JoystickNameForIndex(idx), g);
-        return;
+        /* Console ZyperOS senza mappa da PortMaster (PM_SDL_LINE vuoto): quella che ZyperOS stesso documenta per il suo pad. La croce e' fatta di tasti (BTN_DPAD_*)
+         * e SDL numera i tasti nell'ordine dei codici (devinput.h e *_input.h di ZyperOS): A b0, B b1, X b2, Y b3, L1 b4, R1 b5, L2 b6, R2 b7, Select b8, Start b9, poi croce e Menu */
+        const char *nm = SDL_JoystickNameForIndex(idx); if (!nm) nm = "";
+        int dpad = -1, menu = -1;
+        if (strstr(nm, "Brick")) { dpad = 13; menu = 10; }              /* Brick, Brick Pro: Menu b10, F1 b11, F2 b12, croce b13-b16 */
+        else if (strstr(nm, "Smart Pro")) { dpad = 11; menu = 10; }     /* Smart Pro, Smart Pro S: Menu b10, croce b11-b14 */
+        else if (strstr(nm, "pixel2")) { dpad = 10; menu = 14; }        /* Pixel 2: croce b10-b13, Menu b14 */
+        if (dpad < 0) return;
+        char m[500];
+        snprintf(m, sizeof m, "%s,%s,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,back:b8,start:b9,guide:b%d,dpup:b%d,dpdown:b%d,dpleft:b%d,dpright:b%d,", g, nm, menu, dpad, dpad + 1, dpad + 2, dpad + 3);
+        if (SDL_GameControllerAddMapping(m) < 0 || !SDL_IsGameController(idx)) return;
+        fprintf(stderr, "pad: mappa di ZyperOS per '%s' (croce da b%d)\n", nm, dpad);
     }
     if (SDL_GameControllerOpen(idx)) pad_count++;
     fprintf(stderr, "pad: %s\n", SDL_GameControllerNameForIndex(idx));
@@ -80,6 +91,14 @@ static int pad_convert(SDL_Event *e) {
     }
     case SDL_CONTROLLERAXISMOTION: {
         int ax = e->caxis.axis, v = e->caxis.value;
+        if (ax == SDL_CONTROLLER_AXIS_TRIGGERLEFT || ax == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {   /* L2/R2: tasti F2/F3, senza ripetizione */
+            static int trg[2];
+            int ti = ax == SDL_CONTROLLER_AXIS_TRIGGERRIGHT, td = v > 16000;
+            if (td == trg[ti]) return 0;
+            trg[ti] = td;
+            pad_make(e, ti ? SDLK_F3 : SDLK_F2, td, 0);
+            return 1;
+        }
         if (ax != SDL_CONTROLLER_AXIS_LEFTX && ax != SDL_CONTROLLER_AXIS_LEFTY) return 0;
         int i = ax == SDL_CONTROLLER_AXIS_LEFTX ? 0 : 1;
         int dir = v > 16000 ? 1 : v < -16000 ? -1 : 0;

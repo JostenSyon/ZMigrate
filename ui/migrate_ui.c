@@ -25,6 +25,7 @@
 
 #define W 640
 #define H 480
+static int cv_w = W, cv_h = H, cv_ox = 0, cv_oy = 0;   /* la scena e' 640x480 (4:3), messa al centro di una tela con la forma dello schermo vero */
 #define ZU(n) ((int)((n) * 0.625f + 0.5f))   /* la tela di ZyperOS e' 1024x768: 640x480 = 0,625 px per unita' */
 #define RGB(r, g, b) ((SDL_Color){(r), (g), (b), 255})
 #define ZHEX(v) RGB((v) >> 16, ((v) >> 8) & 255, (v) & 255)
@@ -894,6 +895,12 @@ static void draw_screen0(void) {
     if (mode == M_C1 || mode == M_C2) draw_confirm();
 }
 static void draw_screen(void) {
+    if (cv_w > W || cv_h > H) {   /* schermo non 4:3: tutta la tela col fondo del tema, poi la scena 4:3 al centro */
+        SDL_RenderSetViewport(ren, NULL);
+        set_color(Z_BG); SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_NONE); SDL_RenderClear(ren);
+        SDL_Rect vb = {cv_ox, cv_oy, W, H};
+        SDL_RenderSetViewport(ren, &vb);
+    }
     draw_screen0();
     if (real && dry) {   /* prova: legge davvero ma non scrive niente */
         const char *t = lang ? "PROVA · non scrive" : "DRY RUN · no writes";
@@ -1183,7 +1190,8 @@ int main(int argc, char **argv) {
     if (TTF_Init() != 0) return 3;
     SDL_Window *win = NULL;
     if (shot) {
-        shot_surf = SDL_CreateRGBSurfaceWithFormat(0, W, H, 32, SDL_PIXELFORMAT_ARGB8888);
+        int shw = W, shh = H; { const char *pn = getenv("MIGRATE_PANEL"); if (pn) sscanf(pn, "%dx%d", &shw, &shh); }   /* prove: schermo finto */
+        shot_surf = SDL_CreateRGBSurfaceWithFormat(0, shw, shh, 32, SDL_PIXELFORMAT_ARGB8888);
         ren = shot_surf ? SDL_CreateSoftwareRenderer(shot_surf) : NULL;
         if (!ren) return 3;
     } else {
@@ -1197,7 +1205,15 @@ int main(int argc, char **argv) {
         if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
         if (!ren) return 3;
     }
-    SDL_RenderSetLogicalSize(ren, W, H);
+    {   /* la risoluzione si legge dal sistema, mai presupposta: 16:9 = tela piu' larga, quadrato = piu' alta */
+        int sw = W, sh = H;
+        if (SDL_GetRendererOutputSize(ren, &sw, &sh) != 0 || sw < 1 || sh < 1) { sw = W; sh = H; }
+        if ((long)sw * H >= (long)sh * W) { cv_h = H; cv_w = (int)((long)H * sw / sh); if (cv_w < W) cv_w = W; }
+        else { cv_w = W; cv_h = (int)((long)W * sh / sw); if (cv_h < H) cv_h = H; }
+        cv_ox = (cv_w - W) / 2; cv_oy = (cv_h - H) / 2;
+        fprintf(stderr, "schermo %dx%d, tela %dx%d\n", sw, sh, cv_w, cv_h);
+        SDL_RenderSetLogicalSize(ren, cv_w, cv_h);
+    }
     SDL_ShowCursor(SDL_DISABLE);
     if (!open_fonts()) { fprintf(stderr, "font non trovato (MIGRATE_FONTS o MIGRATE_FONT)\n"); return 3; }
     apply_theme();

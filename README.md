@@ -1,9 +1,18 @@
 # ZMigrate
 
-Migrate SD card app for ZyperOS (R36S): moves the whole system and data from the
-boot micro SD (slot 1) to a bigger card in slot 2.
+Migrate SD card app for ZyperOS (R36S): moves the whole system and your data from the boot micro SD (slot 1)
+to a bigger card in slot 2. The old card is only read, never written.
 
-- `ui/` native SDL2 UI (C), `migrate/` worker and helpers (Python), `tests/` logic tests
-- Build (aarch64): `gcc -std=gnu11 -O2 -Iui -I/usr/include/SDL2 -o migrate-ui ui/migrate_ui.c -lSDL2 -lSDL2_ttf -lm`
-- Tests: `bash tests/run_tests.sh`
-- Installed on the console in `/mnt/SDCARD/Roms/Ports/zmigrate/` with `ZMigrate.sh`
+How it works: clones the boot area and system partitions, creates the partition table, formats the data
+partition (exFAT, label ZYPEROS), copies the files you choose and verifies them (system always; the rest
+fully, or quickly if you turn "Full data check" off).
+
+## Build
+`./build.sh` (needs Docker): compiles the aarch64 program and writes `dist/zmigrate-<version>.zip`.
+Logic tests: `bash tests/run_tests.sh`.
+
+## Install
+Unzip into the `Roms/Ports` folder of the SD: `ZMigrate.sh` and the `zmigrate/` folder.
+
+## License
+MIT
