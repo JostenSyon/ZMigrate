@@ -48,6 +48,7 @@ def render(accent=(190, 242, 60), kraft=False):
             elif f<0.69: x1=w-int((f-0.60)/0.09*w*0.13)
             else: x1=int(w*0.87)
             for c in range(x1):
+                if (r==0 and (c<2 or c>=x1-2)) or (r==1 and (c<1 or c>=x1-1)): continue   # angoli in alto smussati, come la cartella
                 if 0.25<=f<0.40 and c>=w-max(1,int(w*0.09)) : continue
                 m[(x0+c,y0+r)]=1
         return m
@@ -70,8 +71,9 @@ def render(accent=(190, 242, 60), kraft=False):
                 for dy in(-1,0,1):
                     if (x+dx,y+dy) not in cells:o.add((x+dx,y+dy))
         return o
+    inner={(x,y) for (x,y) in big if any((x+dx,y+dy) not in big for dx in (-1,0,1) for dy in (-1,0,1))}   # bordo di 2 pixel: uno fuori e uno dentro, cosi' l'ingombro resta quello di prima (base sulla riga 61)
     for (x,y) in outline(big): C[y][x]=INK
-    for (x,y),c in big.items(): C[y][x]=c
+    for (x,y),c in big.items(): C[y][x]=INK if (x,y) in inner else c
     def harrow(cx,cy,d,L=22):
         ar=set()
         for t in range(L-6):
