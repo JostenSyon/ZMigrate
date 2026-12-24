@@ -582,6 +582,10 @@ def run(args):
     finally:
         if guard:
             guard.stop.set()
+        if mounted:   # uscita per errore: la destinazione non deve restare montata
+            subprocess.run(["sync"])
+            subprocess.run(["umount", MNT], capture_output=True)
+            unmount_dst()
 
 
 def main():
