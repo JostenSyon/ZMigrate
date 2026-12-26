@@ -15,7 +15,7 @@ typedef long long ll;
 #define MG_SYS_SECTORS 2260992LL                 /* i primi settori = TUTTO il sistema: bootloader, p1 boot, p2 e p4 squashfs */
 #define MG_SYS_BYTES (MG_SYS_SECTORS * MG_SECTOR) /* 1157627904 = 1104 MiB esatti */
 #define MG_MBR_MAX_SECTORS 0xFFFFFFFFLL          /* la tabella MBR indirizza al massimo 2 TiB */
-#define MG_MIN_DATA_BYTES (256LL << 20)          /* sotto questo la partizione dati non ha senso */
+#define MG_MIN_DATA_BYTES (64LL << 20)           /* pavimento della partizione dati: oltre al sistema deve esistere; il resto lo decide mg_bar/mg_check dai dati scelti */
 #define MG_BATT_MIN 30                           /* % minima senza alimentazione collegata */
 
 #define MG_SRC_DEV "/dev/mmcblk0"                /* SD1: mai scritta */
@@ -27,7 +27,7 @@ enum {
     MG_E_NODEV,       /* nessuna scheda nello slot 2 */
     MG_E_NAME,        /* il dispositivo non e' mmcblk1 */
     MG_E_ISROOT,      /* e' il disco da cui si avvia, o la sorgente */
-    MG_E_NOTBIGGER,   /* destinazione piu' piccola o uguale alla sorgente */
+    MG_E_NOTBIGGER,   /* non piu' usato dalla 1.1.0: una scheda piu' piccola va bene se ci stanno sistema e dati scelti */
     MG_E_TOOBIG,      /* oltre i 2 TiB dell'MBR */
     MG_E_TOOSMALL,    /* non ci stanno i dati scelti */
     MG_E_BATTERY,     /* batteria bassa e non in carica */
@@ -279,7 +279,6 @@ static int mg_check(const MgCheck *c) {
     if (mg_root_disk(c->root_dev_cmdline, r, sizeof r) && !strcmp(r, d)) return MG_E_ISROOT;
     if (!c->root_dev_cmdline || !mg_root_disk(c->root_dev_cmdline, r, sizeof r)) return MG_E_ISROOT;   /* non si sa da dove si e' avviati: non si scrive */
     if (c->with_sys) {
-        if (c->dst_sectors <= c->src_sectors) return MG_E_NOTBIGGER;
         MgTable t;
         int rc = mg_table(c->dst_sectors, &t);
         if (rc) return rc;

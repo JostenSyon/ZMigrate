@@ -1,5 +1,5 @@
 #!/bin/bash
-# Migra scheda SD: passa tutto da una micro SD a una piu capiente (il lavoro lo fa migrate_worker.py).
+# Migra scheda SD: passa da una micro SD a un'altra, piu grande o piu piccola (il lavoro lo fa migrate_worker.py).
 HERE="$(cd "$(dirname "$0")" && pwd)"
 D="$HERE/zmigrate"
 if [ ! -d /mnt/SDCARD/ZyperOS ]; then

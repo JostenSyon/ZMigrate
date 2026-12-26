@@ -71,8 +71,14 @@ static void t_table(void) {
 static void t_check(void) {
     MgCheck c = {"/dev/mmcblk1", CMD, 62333952LL, 250000000LL, GB(10), 1, 1, 80, 0};
     CHECK(mg_check(&c) == MG_OK);
-    c.dst_sectors = c.src_sectors;      CHECK(mg_check(&c) == MG_E_NOTBIGGER); c.dst_sectors = 250000000LL;
-    c.dst_sectors = c.src_sectors - 1;  CHECK(mg_check(&c) == MG_E_NOTBIGGER); c.dst_sectors = 250000000LL;
+    c.dst_sectors = c.src_sectors;      CHECK(mg_check(&c) == MG_OK);          /* 1.1.0: anche piu' piccola o uguale, se ci stanno i dati */
+    c.dst_sectors = 7812500LL;          c.need_bytes = GB(1);   CHECK(mg_check(&c) == MG_OK);        /* 4 GB: sistema + 1 GB di dati ci stanno */
+    c.need_bytes = GB(2.5); CHECK(mg_check(&c) == MG_OK);
+    c.need_bytes = GB(2.7); CHECK(mg_check(&c) == MG_E_TOOSMALL);                                   /* ~2,7 GB: oltre la riserva */
+    c.dst_sectors = 3906250LL;          c.need_bytes = GB(0.9); CHECK(mg_check(&c) == MG_E_TOOSMALL);   /* 2 GB: restano ~0,8 GB */
+    c.need_bytes = GB(0.5); CHECK(mg_check(&c) == MG_OK);
+    c.dst_sectors = MG_SYS_SECTORS + 100; c.need_bytes = 0; CHECK(mg_check(&c) == MG_E_TOOSMALL);   /* sistema da solo, niente partizione dati */
+    c.dst_sectors = 250000000LL; c.need_bytes = GB(10);
     c.dst_dev = "/dev/mmcblk0";         CHECK(mg_check(&c) == MG_E_NAME);      c.dst_dev = "/dev/mmcblk1";
     c.dst_dev = "/dev/mmcblk1p3";       CHECK(mg_check(&c) == MG_E_NAME);      c.dst_dev = "/dev/mmcblk1";
     c.dst_dev = "";                     CHECK(mg_check(&c) == MG_E_NODEV);     c.dst_dev = "/dev/mmcblk1";
@@ -142,6 +148,10 @@ static void t_bar(void) {
     mg_toggle(&m, roms);                                /* + 9,5 GB */
     mg_bar(&m, &c, &b);
     CHECK(b.dat == GB(9.5) && b.missing == 0 && b.f_dat > 0.07f);
+    /* 1.1.0: scheda piu' piccola della sorgente (16 GB contro 58 GB) ma con spazio per i dati scelti */
+    MgCard sm = {GB(16), 0, 1, GB(58), GB(20)};
+    mg_bar(&m, &sm, &b);
+    CHECK(b.missing == 0 && mg_can_next(&m, &b) && b.free_b > 0);
     /* non ci sta: scheda piccola */
     MgCard s = {GB(8) + MG_SYS_BYTES, 0, 1, GB(4), GB(2)};
     mg_bar(&m, &s, &b);

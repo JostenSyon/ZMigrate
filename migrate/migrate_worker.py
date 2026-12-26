@@ -3,6 +3,9 @@
 
     migrate_worker.py scan [--unmount]
     migrate_worker.py run --dst-sectors N --paths FILE [--sys 0|1] [--dry-run]
+    migrate_worker.py captest --info
+    migrate_worker.py captest --mode quick|full --dst-sectors N [--erase]   (prova della capacita': quick non distruttiva, full cancella tutto)
+    migrate_worker.py captest --fix --real-bytes B --dst-sectors N --erase   (scheda con capacita' falsa: una sola partizione exFAT nella parte vera)
 
 Regole (provate a mano sulla console, vedi README):
   - la sorgente /dev/mmcblk0 si LEGGE soltanto, mai scritta; l'unica destinazione ammessa e' /dev/mmcblk1;
@@ -13,8 +16,11 @@ Regole (provate a mano sulla console, vedi README):
 Uscita (una riga per volta, sullo stdout):
   scan:  SCAN nome | SRC totale usato | BATT pct carica | DST presente settori parti usato ha_sistema | SYSFILES byte |
          ITEM gruppo genitore byte nome | END
+  captest: TINFO settori nome | TSTART modo byte nome | TPH write|read|verify|restore | TP fatti totali |
+         TRES ok|fake|bad dichiarati reali MBs_scrittura MBs_lettura errori | TFIX byte_della_partizione | DONE | ERR CODICE testo
   run:   PLAN byte_clone byte_copia | PH clone|copy|verify | P fatti totali nome | NOTE testo | DONE | ERR CODICE testo
 """
+import hashlib
 import os
 import re
 import subprocess
@@ -28,10 +34,12 @@ SD = "/mnt/SDCARD"
 MNT = "/tmp/zmig-dst"
 SECTOR = 512
 SYS_SECTORS = 2260992                      # i primi settori = tutto il sistema (bootloader, p1 boot, p2 e p4 squashfs)
-MIN_DATA = 256 << 20
+MIN_DATA = 64 << 20                          # pavimento della partizione dati; il resto dipende da cosa si copia
 BATT_MIN = 30
 SKIP_TOP = {"System Volume Information", "lost+found", ".Trash", ".Trashes", ".fseventsd", ".Spotlight-V100"}
-LOG = "/tmp/zmigrate.log"
+LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrate.log")   # sulla scheda, non in RAM: sopravvive al riavvio
+LOG_MAX = 256 * 1024   # oltre, il vecchio diventa migrate.log.1
+LOG_NAMES = ("migrate.log", "migrate.log.1")
 
 _log = None
 
@@ -39,9 +47,13 @@ _log = None
 def out(*a):
     line = " ".join(str(x) for x in a)
     print(line, flush=True)
-    if _log:
-        _log.write(line + "\n")
-        _log.flush()
+    if _log and not line.startswith(("P ", "TP ")):   # gli avanzamenti no: riempirebbero il file
+        try:
+            _log.write("%s %s\n" % (time.strftime("%H:%M:%S"), line))
+            _log.flush()
+            os.fsync(_log.fileno())   # leggibile anche se si spegne subito dopo
+        except OSError:
+            pass
 
 
 class Fail(Exception):
@@ -75,7 +87,16 @@ def battery():
     base = "/sys/class/power_supply/battery"
     cap = rd(base + "/capacity", "-1")
     st = rd(base + "/status", "")
-    return (int(cap) if cap.lstrip("-").isdigit() else -1), (1 if st in ("Charging", "Full") else 0)
+    chg = 1 if st in ("Charging", "Full") else 0
+    # su R36S lo status dice "Not charging" anche con il DC collegato: conta anche un alimentatore (Mains/USB) online
+    try:
+        for n in os.listdir("/sys/class/power_supply"):
+            d = "/sys/class/power_supply/" + n
+            if rd(d + "/type") in ("Mains", "USB") and rd(d + "/online") == "1":
+                chg = 1
+    except OSError:
+        pass
+    return (int(cap) if cap.lstrip("-").isdigit() else -1), chg
 
 
 # ---------- montaggi ----------
@@ -98,24 +119,44 @@ def mounts_of(dev, pid="self"):
 
 
 _SETNS = ("import os,sys\n"
-          "fd=os.open('/proc/1/ns/mnt',os.O_RDONLY)\n"
+          "fd=os.open(sys.argv[1],os.O_RDONLY)\n"
           "os.setns(fd,os.CLONE_NEWNS)\n"
-          "os.execvp('umount',['umount',sys.argv[1]])\n")
+          "os.execvp('umount',['umount',sys.argv[2]])\n")
+
+
+def namespaces():
+    """un processo per ogni spazio di montaggio: {nome dello spazio: pid}. Il nostro e' "self".
+    Un montaggio rimasto in uno spazio privato (per esempio quello di un server SSH) tiene occupata la scheda
+    anche se dal sistema principale non si vede."""
+    res = {}
+    try:
+        res[os.readlink("/proc/self/ns/mnt")] = "self"
+    except OSError:
+        res["self"] = "self"
+    try:
+        pids = sorted((n for n in os.listdir("/proc") if n.isdigit()), key=int)
+    except OSError:
+        pids = []
+    for pid in pids:
+        try:
+            res.setdefault(os.readlink("/proc/%s/ns/mnt" % pid), pid)
+        except OSError:
+            pass
+    return res
+
+
+def dst_mounts():
+    """[(pid, mount point)] di tutti i montaggi della destinazione, in ogni spazio; il montaggio del worker non conta"""
+    return [(pid, mp) for pid in namespaces().values() for mp in mounts_of(DST, pid) if mp != MNT]
 
 
 def unmount_dst():
-    """smonta la destinazione dal namespace globale (dove il servizio delle schede la monta da solo) e da questo; ignora il montaggio del worker"""
-    left = 0
-    for pid in ("1", "self"):
-        for mp in mounts_of(DST, pid):
-            if mp == MNT:
-                continue
-            if pid == "1":
-                subprocess.run([sys.executable, "-I", "-c", _SETNS, mp], capture_output=True)
-            else:
-                subprocess.run(["umount", mp], capture_output=True)
-            left += 1 if mp in mounts_of(DST, pid) else 0
-    return left
+    """smonta la destinazione ovunque sia montata"""
+    for pid, mp in dst_mounts():
+        if pid == "self":
+            subprocess.run(["umount", mp], capture_output=True)
+        else:
+            subprocess.run([sys.executable, "-I", "-c", _SETNS, "/proc/%s/ns/mnt" % pid, mp], capture_output=True)
 
 
 class Guardian(threading.Thread):
@@ -128,10 +169,32 @@ class Guardian(threading.Thread):
 
     def run(self):
         while not self.stop.is_set():
-            if any(mp != MNT for pid in ("1", "self") for mp in mounts_of(DST, pid)):
-                self.hits += 1
-                unmount_dst()
+            try:   # un errore qui non deve spegnere la guardia a meta' lavoro
+                if dst_mounts():
+                    self.hits += 1
+                    out("NOTE la scheda nello slot 2 e' stata rimontata: la smonto")
+                    unmount_dst()
+            except Exception as e:
+                out("NOTE guardiano:", repr(e))
             self.stop.wait(0.4)
+
+
+def free_dst(tries=20):
+    """destinazione libera: smonta e ricontrolla per qualche secondo (il sistema puo' stare montandola o controllandola)"""
+    for _ in range(tries):
+        unmount_dst()
+        if not dst_mounts():
+            return
+        time.sleep(0.5)
+    left = dst_mounts()
+    raise Fail("BUSY", "la scheda nello slot 2 resta montata: " + ", ".join("%s (processo %s)" % (mp, pid) for pid, mp in left[:3]))
+
+
+def io_code(e):
+    """errore di sistema -> codice: EIO/ENXIO/ENODEV = la scheda non risponde"""
+    import errno
+    n = getattr(e, "errno", None)
+    return "CARD" if n in (errno.EIO, errno.ENXIO, errno.ENODEV, getattr(errno, "ENOMEDIUM", 123)) else "FULL" if n == errno.ENOSPC else "UNKNOWN"
 
 
 # ---------- dimensioni ----------
@@ -188,6 +251,7 @@ def scan(args):
         parts = len(nums)
         has_sys = 0
         used = 0
+        free = 0
 
         def label(dev):
             try:
@@ -197,21 +261,23 @@ def scan(args):
 
         if parts and label(DST + "p3") == "ZYPEROS" and label(DST + "p1") == "R36SBOOT":
             has_sys = 1
-        big = DST + "p%d" % max(nums) if parts else DST
+        big = DST + "p3" if has_sys else DST + "p%d" % max(nums) if parts else DST   # su una scheda ZyperOS i dati stanno in p3 (p4 e' il sistema, pieno)
         mps = [mp for pid in ("1", "self") for mp in mounts_of(big, pid)]
         try:
             if mps:
                 v = os.statvfs(mps[0])
                 used = (v.f_blocks - v.f_bfree) * v.f_frsize
+                free = v.f_bavail * v.f_frsize
             elif parts:
                 os.makedirs(MNT, exist_ok=True)
                 if subprocess.run(["mount", "-o", "ro", big, MNT], capture_output=True).returncode == 0:
                     v = os.statvfs(MNT)
                     used = (v.f_blocks - v.f_bfree) * v.f_frsize
+                    free = v.f_bavail * v.f_frsize
                     subprocess.run(["umount", MNT], capture_output=True)
         except OSError:
             pass
-        out("DST 1", ds, parts, used, has_sys)
+        out("DST 1", ds, parts, used, has_sys, free, real_bytes_marked(ds))
     out("SCAN ZyperOS")
     out("SYSFILES", tree_size(os.path.join(SD, "ZyperOS")))
     out("ITEM 0 - 0 ZyperOS")
@@ -266,9 +332,40 @@ def sfdisk_script(total):
             % (DST, t[1], DST, t[2], DST, SYS_SECTORS, total - SYS_SECTORS, DST, t[4]))
 
 
-def checks(dst_sectors):
+def read_marker_block():
+    try:
+        fd = os.open(DST, os.O_RDONLY)
+        try:
+            return os.pread(fd, 512, 512)
+        finally:
+            os.close(fd)
+    except OSError:
+        return b""
+
+
+def real_bytes_marked(dev_sec):
+    """capacita' reale scritta da una prova completa (0 = nessuna): vale solo se la capacita' dichiarata e' la stessa"""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import captest as ct
+    return ct.marker_decode(read_marker_block(), dev_sec * SECTOR)
+
+
+def usable_sectors(dev_sec):
+    r = real_bytes_marked(dev_sec) // SECTOR
+    return r if 0 < r < dev_sec else dev_sec
+
+
+def write_marker_block(block):
+    fd = os.open(DST, os.O_WRONLY)
+    try:
+        os.pwrite(fd, block, 512)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def checks(dst_sectors, need_bytes=0):
     root = root_disk()
-    src_s = dev_sectors(SRC)
     if DST == SRC or root == DST:
         raise Fail("ISROOT", "la destinazione e' il disco di sistema")
     if root != SRC:
@@ -278,12 +375,14 @@ def checks(dst_sectors):
         raise Fail("NODEV", "nessuna scheda nello slot 2")
     if now != dst_sectors:
         raise Fail("CHANGED", "la scheda nello slot 2 non e' quella mostrata (%d != %d)" % (now, dst_sectors))
-    if now <= src_s:
-        raise Fail("NOTBIGGER", "la scheda nuova non e' piu' grande")
-    if now > 0xFFFFFFFF:
+    use = usable_sectors(now)   # se la scheda e' stata provata e ha una capacita' falsa, conta solo la parte vera
+    if use > 0xFFFFFFFF:
         raise Fail("TOOBIG", "oltre i 2 TiB")
-    if now < SYS_SECTORS + MIN_DATA // SECTOR:
+    if use < SYS_SECTORS + MIN_DATA // SECTOR:
         raise Fail("TOOSMALL", "troppo piccola")
+    part = (use - SYS_SECTORS) * SECTOR   # la partizione dati: tutto quello che avanza dopo il sistema
+    if need_bytes > part - (part // 100 + (32 << 20)):   # stessa riserva exFAT dell'interfaccia (mg_exfat_reserve)
+        raise Fail("TOOSMALL", "non ci stanno i dati scelti: servono %d MB, ce ne sono %d" % (need_bytes >> 20, (part - part // 100 - (32 << 20)) >> 20))
     pct, chg = battery()
     if pct >= 0 and pct < BATT_MIN and not chg:
         raise Fail("BATTERY", "batteria %d%%" % pct)
@@ -297,7 +396,7 @@ def read_paths(path):
             if not r:
                 continue
             if r.startswith("/") or ".." in r.split("/"):
-                raise Fail("IO", "percorso non valido: " + r)
+                raise Fail("USAGE", "percorso non valido: " + r)
             res.append(r)
     return res
 
@@ -316,6 +415,8 @@ def list_files(rels):
                 for dn in dirs:
                     items.append((os.path.relpath(os.path.join(d, dn), SD), True, 0))
                 for fn in sorted(files):
+                    if fn in LOG_NAMES and os.path.realpath(d) == os.path.realpath(os.path.dirname(LOG)):   # il registro cresce mentre si copia: non va sulla scheda nuova
+                        continue
                     fp = os.path.join(d, fn)
                     try:
                         st = os.stat(fp)
@@ -327,28 +428,6 @@ def list_files(rels):
     return items
 
 
-def copy_file(src, dst, prog, base, total, name, dry):
-    done = 0
-    with open(src, "rb") as fi:
-        fo = None if dry else open(dst, "wb")
-        try:
-            while True:
-                b = fi.read(1 << 20)
-                if not b:
-                    break
-                if fo:
-                    fo.write(b)
-                done += len(b)
-                prog.emit(base + done, total, name)
-        finally:
-            if fo:
-                fo.close()
-    if not dry:
-        st = os.stat(src)
-        os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
-    return done
-
-
 def is_sys(rel):
     return rel == "ZyperOS" or rel.startswith("ZyperOS/")
 
@@ -358,67 +437,70 @@ def weight(rel, size, full):
     return size if (full or is_sys(rel)) else 0
 
 
-def cmp_stream(a, b, size, prog, base, total, name):
-    """confronto completo; ritorna (uguali, byte letti)"""
-    done = 0
-    with open(a, "rb") as fa, open(b, "rb") as fb:
-        while done < size:
-            n = min(1 << 20, size - done)
-            if fa.read(n) != fb.read(n):
-                return False, done
-            done += n
-            prog.emit(base + done, total, name)
-    return True, done
+def clone_piece(b, done):
+    """pezzo di clone da confrontare: nel primo si saltano la tabella delle partizioni (settore 0 dopo i primi 446 byte, e' nuova)
+    e il settore 1 (il blocco "scheda provata" appartiene alla scheda su cui sta, non si copia)"""
+    return b[:446] + b[1024:] if done == 0 else b
 
 
-def verify_one(a, b, size, full, prog, base, total):
-    """ritorna (ok, byte contati nel progresso)"""
-    name = ""
-    if os.stat(b).st_size != size:
-        return False, weight("", size, full)
-    if full or size <= 131072:
-        ok, n = cmp_stream(a, b, size, prog, base, total, name)
-        return ok, size
-    with open(a, "rb") as fa, open(b, "rb") as fb:   # il resto non scelto per il controllo completo: inizio e fine
-        for off in (0, max(0, size - 65536)):
-            fa.seek(off)
-            fb.seek(off)
-            if fa.read(65536) != fb.read(65536):
-                return False, 131072
-    return True, 131072
-
-
-def verify_dev(prog, total, clone_total):
-    """il sistema si controlla SEMPRE per intero: i primi settori della scheda nuova uguali a quelli della sorgente (salvo la tabella nel settore 0)"""
-    fa = os.open(SRC, os.O_RDONLY)
+def verify_dev(prog, total, clone_total, prints):
+    """il sistema si controlla SEMPRE per intero, rileggendo solo la scheda nuova e confrontando le impronte del clone"""
     fb = os.open(DST, os.O_RDONLY)
     try:
-        done = 0
-        while done < clone_total:
-            n = min(4 << 20, clone_total - done)
-            a = os.pread(fa, n, done)
-            b = os.pread(fb, n, done)
-            if done == 0:   # settore 0: il codice di avvio (primi 446 byte) uguale, la tabella delle partizioni e' quella nuova
-                if a[:446] != b[:446]:
-                    return False
-                a, b = a[512:], b[512:]
-            if a != b:
-                return False
-            done += n
-            prog.emit(done, total, "")
-        return True
+        state = {"i": 0, "done": 0, "ok": True}
+
+        def produce(put):
+            done = 0
+            while done < clone_total:
+                n = min(4 << 20, clone_total - done)
+                b = os.pread(fb, n, done)
+                put((done, b))
+                done += n
+
+        def consume(item):
+            done, b = item
+            if hashlib.sha256(clone_piece(b, done)).digest() != prints[state["i"]]:
+                state["ok"] = False
+            state["i"] += 1
+            prog.emit(done + len(b), total, "")
+
+        fc.pipeline(produce, consume)
+        return state["ok"] and state["i"] == len(prints)
     finally:
-        os.close(fa)
         os.close(fb)
 
 
+RETRY_CODES = ("BUSY", "TABLE", "PART", "FORMAT", "MOUNT")   # possono essere passeggeri: si ricomincia una volta. Copia diversa o scheda che non risponde no
+
+
+class Retry(Exception):
+    pass
+
+
 def run(args):
+    """la migrazione; per un problema passeggero ricomincia da capo una volta sola, al secondo da' errore"""
+    dst_sectors = int(args[args.index("--dst-sectors") + 1])
+    usable = usable_sectors(dst_sectors) if os.path.exists(DST) else dst_sectors
+    mark = (usable, read_marker_block() if usable != dst_sectors else b"")   # letto una volta: il clone copia il settore 1 della sorgente
+    for attempt in (1, 2):
+        try:
+            return run_once(args, mark, attempt == 1)
+        except Retry:
+            time.sleep(3)
+
+
+def run_once(args, mark, may_retry):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    global fc
+    import fastcopy as fc
     dry = "--dry-run" in args
     sys_sel = args[args.index("--sys") + 1] == "1" if "--sys" in args else False
     dst_sectors = int(args[args.index("--dst-sectors") + 1])
+    usable, mark_block = mark   # il clone copia anche il settore 1 della sorgente: dopo si rimette quello della destinazione
     rels = read_paths(args[args.index("--paths") + 1])
     guard = None
     mounted = False
+    clone_prints = []
     try:
         checks(dst_sectors)
         files = list_files(rels)
@@ -433,25 +515,31 @@ def run(args):
         else:
             guard = Guardian()
             guard.start()
-            unmount_dst()
-            if mounts_of(DST, "1") or [m for m in mounts_of(DST) if m != MNT]:
-                raise Fail("IO", "la destinazione resta montata")
-            checks(dst_sectors)   # ricontrollo subito prima di scrivere
+            free_dst()
+            checks(dst_sectors, copy_total if sys_sel else 0)   # ricontrollo subito prima di scrivere (con il sistema: ci stanno i dati scelti?)
         if sys_sel:
             out("PH clone")
             fi = os.open(SRC, os.O_RDONLY)
             fo = None if dry else os.open(DST, os.O_WRONLY)   # niente O_CREAT/O_TRUNC: e' un dispositivo
             try:
-                done = 0
-                while done < clone_total:
-                    n = min(4 << 20, clone_total - done)
-                    b = os.pread(fi, n, done)
-                    if len(b) != n:
-                        raise Fail("IO", "lettura corta della sorgente a %d" % done)
-                    if fo is not None and os.pwrite(fo, b, done) != n:
-                        raise Fail("IO", "scrittura corta a %d" % done)
-                    done += n
-                    prog.emit(done, clone_total, "")
+                def read_src(put):
+                    done = 0
+                    while done < clone_total:
+                        n = min(4 << 20, clone_total - done)
+                        b = os.pread(fi, n, done)
+                        if len(b) != n:
+                            raise Fail("READ", "lettura corta della sorgente a %d" % done)
+                        clone_prints.append(hashlib.sha256(clone_piece(b, done)).digest())
+                        put((done, b))
+                        done += n
+
+                def write_dst(item):
+                    done, b = item
+                    if fo is not None and os.pwrite(fo, b, done) != len(b):
+                        raise Fail("WRITE", "scrittura corta a %d" % done)
+                    prog.emit(done + len(b), clone_total, "")
+
+                fc.pipeline(read_src, write_dst)
                 if fo is not None:
                     os.fsync(fo)
             finally:
@@ -472,9 +560,18 @@ def run(args):
                         os.close(fz)
                 except OSError:
                     pass
-                r = subprocess.run(["sfdisk", "--force", DST], input=sfdisk_script(dst_sectors), capture_output=True, text=True)
+                r = subprocess.run(["sfdisk", "--force", DST], input=sfdisk_script(usable), capture_output=True, text=True)
                 if r.returncode != 0:
-                    raise Fail("IO", "sfdisk: " + (r.stderr or r.stdout).strip()[-200:])
+                    raise Fail("TABLE", "sfdisk: " + (r.stderr or r.stdout).strip()[-200:])
+                try:   # il blocco "scheda provata" appartiene alla scheda su cui sta: mai copiato dalla sorgente, e quello della destinazione resta
+                    if mark_block:
+                        write_marker_block(mark_block)
+                    else:
+                        import captest as _ct
+                        if read_marker_block().startswith(_ct.MARK_MAGIC):   # arrivato dalla sorgente con il clone: si toglie (le altre schede non cambiano di un byte)
+                            write_marker_block(bytes(512))
+                except OSError:
+                    pass
                 subprocess.run(["blockdev", "--rereadpt", DST], capture_output=True)
                 subprocess.run(["partx", "-u", DST], capture_output=True)
                 for _ in range(60):
@@ -482,24 +579,26 @@ def run(args):
                         break
                     time.sleep(0.25)
                 else:
-                    raise Fail("IO", "la partizione dati non compare")
+                    raise Fail("PART", "la partizione dati non compare")
                 unmount_dst()
                 for attempt in range(8):   # se il sistema ha comunque rimontato qualcosa, si smonta e si riprova
                     unmount_dst()
                     r = subprocess.run(["mkfs.exfat", "-L", "ZYPEROS", DST + "p3"], capture_output=True, text=True)
+                    if r.returncode != 0 and dst_mounts():
+                        out("NOTE ancora montata:", dst_mounts()[:3])
                     if r.returncode == 0:
                         break
                     out("NOTE mkfs riprovo:", (r.stderr or r.stdout).strip()[-80:])
                     time.sleep(1.0)
                 else:
-                    raise Fail("IO", "mkfs.exfat: " + (r.stderr or r.stdout).strip()[-200:])
+                    raise Fail("FORMAT", "mkfs.exfat: " + (r.stderr or r.stdout).strip()[-200:])
                 unmount_dst()
         out("PH copy")
         if not dry:
             os.makedirs(MNT, exist_ok=True)
             r = subprocess.run(["mount", "-t", "exfat", "-o", "noatime", DST + "p3", MNT], capture_output=True, text=True)
             if r.returncode != 0:
-                raise Fail("IO", "mount: " + (r.stderr or r.stdout).strip()[-200:])
+                raise Fail("MOUNT", "mount: " + (r.stderr or r.stdout).strip()[-200:])
             mounted = True
             v = os.statvfs(MNT)
             if v.f_bavail * v.f_frsize < copy_total + (64 << 20):
@@ -511,14 +610,20 @@ def run(args):
                         os.makedirs(os.path.join(MNT, "Roms", sub), exist_ok=True)
             except OSError:
                 pass
-        done = 0
+        todo = []
         for rel, is_dir, size in files:
             if is_dir:
                 if not dry:
                     os.makedirs(os.path.join(MNT, rel), exist_ok=True)
                 continue
-            name = "/".join(rel.split("/")[:2]) if rel.startswith("Roms/") else rel.split("/")[0]
-            done += copy_file(os.path.join(SD, rel), os.path.join(MNT, rel), prog, done, copy_total, name, dry)
+            todo.append((rel, os.path.join(SD, rel), os.path.join(MNT, rel)))
+        copied = [0]
+
+        def on_bytes(rel, n):
+            copied[0] += n
+            prog.emit(min(copied[0], copy_total), copy_total, "/".join(rel.split("/")[:2]) if rel.startswith("Roms/") else rel.split("/")[0])
+
+        prints = fc.copy_tree(todo, lambda rel: full or is_sys(rel), on_bytes, write=not dry)
         prog.emit(copy_total, copy_total, "", True)
         out("PH verify")
         if not dry:
@@ -530,38 +635,27 @@ def run(args):
                 pass
             vdone = 0
             if sys_sel:
-                if not verify_dev(prog, ver_total, clone_total):
-                    raise Fail("IO", "verifica del sistema: la scheda nuova non e' uguale all'originale")
+                if not verify_dev(prog, ver_total, clone_total, clone_prints):
+                    raise Fail("VERIFY", "verifica del sistema: la scheda nuova non e' uguale all'originale")
                 vdone = clone_total
             bad = 0
-            for rel, is_dir, size in files:
-                a = os.path.join(SD, rel)
+            seen = [vdone]
+
+            def tick(n):
+                seen[0] += n
+                prog.emit(min(seen[0], ver_total), ver_total, "")
+
+            for rel, is_dir, size in files:   # sistema: sempre per intero. Dati: per intero, oppure dimensione + inizio e fine
                 b = os.path.join(MNT, rel)
-                if not full and not is_sys(rel):   # senza la verifica dei dati si controlla solo il sistema (veloce)
-                    continue
                 try:
-                    if is_dir:
-                        ok, n = os.path.isdir(b), 0
-                    else:
-                        ok, n = verify_one(a, b, size, full or is_sys(rel), prog, vdone, ver_total)
+                    ok = os.path.isdir(b) if is_dir else fc.check_file(b, prints[rel], full or is_sys(rel), tick if full or is_sys(rel) else None)
                 except OSError:
-                    ok, n = False, weight(rel, size, full)
-                if not ok:
-                    try:   # un file vivo (un registro, un log) puo' essere cambiato dopo la copia: non e' un errore della scheda
-                        sa, sb = os.stat(a), os.stat(b)
-                        live = sa.st_mtime_ns != sb.st_mtime_ns or sa.st_size != sb.st_size
-                    except OSError:
-                        live = False
-                    if live and not is_sys(rel):
-                        out("NOTE cambiato mentre si copiava, va bene:", rel)
-                        ok = True
+                    ok = False
                 if not ok:
                     bad += 1
                     out("NOTE diverso:", rel)
-                vdone += 0 if is_dir else weight(rel, size, full)
-                prog.emit(vdone, ver_total, "")
             if bad:
-                raise Fail("IO", "verifica: %d elementi diversi" % bad)
+                raise Fail("VERIFY", "verifica: %d elementi diversi" % bad)
             prog.emit(ver_total, ver_total, "", True)
         if mounted:
             subprocess.run(["sync"])
@@ -574,10 +668,14 @@ def run(args):
         subprocess.run(["blockdev", "--flushbufs", DST], capture_output=True)
         out("DONE")
     except Fail as e:
+        if may_retry and e.code in RETRY_CODES:
+            out("NOTE primo tentativo fallito (%s: %s): ricomincio una volta" % (e.code, e))
+            out("RETRY", e.code)
+            raise Retry()
         out("ERR", e.code, str(e))
         raise SystemExit(2)
     except Exception as e:   # qualunque altra cosa: errore (la sorgente non e' mai stata scritta)
-        out("ERR IO", repr(e))
+        out("ERR", io_code(e), repr(e))
         raise SystemExit(2)
     finally:
         if guard:
@@ -588,20 +686,297 @@ def run(args):
             unmount_dst()
 
 
+def test_checks(dst_sectors):
+    root = root_disk()
+    if DST == SRC or root == DST:
+        raise Fail("ISROOT", "la destinazione e' il disco di sistema")
+    if root != SRC:
+        raise Fail("ISROOT", "il disco di avvio non e' %s (%s)" % (SRC, root))
+    now = dev_sectors(DST)
+    if now <= 0 or not os.path.exists(DST):
+        raise Fail("NODEV", "nessuna scheda nello slot 2")
+    if now != dst_sectors:
+        raise Fail("CHANGED", "la scheda nello slot 2 non e' quella mostrata (%d != %d)" % (now, dst_sectors))
+    pct, chg = battery()
+    if pct >= 0 and pct < BATT_MIN and not chg:
+        raise Fail("BATTERY", "batteria %d%%" % pct)
+
+
+def fix_real(args):
+    """scheda con capacita' falsa: una sola partizione exFAT che copre solo la parte vera (come f3fix); cancella tutto"""
+    if "--erase" not in args:
+        raise Fail("USAGE", "serve --erase")
+    real = int(args[args.index("--real-bytes") + 1])
+    dst_sectors = int(args[args.index("--dst-sectors") + 1])
+    test_checks(dst_sectors)
+    start = 2048
+    size = ((real // SECTOR - start) // 2048 - 1) * 2048   # sempre un MiB di margine prima della fine vera
+    if size < 65536:
+        raise Fail("TOOSMALL", "la parte vera e' troppo piccola")
+    guard = Guardian()
+    guard.start()
+    try:
+        free_dst()
+        out("TPH fix")
+        script = "label: dos\nlabel-id: 0x00000000\nunit: sectors\n\n%sp1 : start=%d, size=%d, type=7\n" % (DST, start, size)
+        r = subprocess.run(["sfdisk", "--force", DST], input=script, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Fail("TABLE", "sfdisk: " + (r.stderr or r.stdout).strip()[-200:])
+        subprocess.run(["blockdev", "--rereadpt", DST], capture_output=True)
+        subprocess.run(["partx", "-u", DST], capture_output=True)
+        for _ in range(60):
+            if os.path.exists(DST + "p1"):
+                break
+            time.sleep(0.25)
+        else:
+            raise Fail("PART", "la partizione non compare")
+        for attempt in range(8):
+            unmount_dst()
+            r = subprocess.run(["mkfs.exfat", "-L", "CARD", DST + "p1"], capture_output=True, text=True)
+            if r.returncode == 0:
+                break
+            time.sleep(1.0)
+        else:
+            raise Fail("FORMAT", "mkfs.exfat: " + (r.stderr or r.stdout).strip()[-200:])
+        unmount_dst()
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import captest as ct
+        try:
+            write_marker_block(ct.marker_encode(dst_sectors * SECTOR, real, "full"))
+        except OSError:
+            pass
+        subprocess.run(["blockdev", "--flushbufs", DST], capture_output=True)
+        out("TFIX", size * SECTOR)
+        out("DONE")
+    except Fail as e:
+        out("ERR", e.code, str(e))
+        raise SystemExit(2)
+    finally:
+        guard.stop.set()
+
+
+def mounted_at(dev, fstype, tmp):
+    """cartella dove si legge la partizione: il montaggio che c'e' gia', altrimenti uno nostro in sola lettura"""
+    m = mounts_of_dev(dev)
+    if m:
+        return m, False
+    os.makedirs(tmp, exist_ok=True)
+    r = subprocess.run(["mount", "-t", fstype, "-o", "ro", dev, tmp], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Fail("MOUNT", "non si legge %s" % dev)
+    return tmp, True
+
+
+def mounts_of_dev(dev):
+    try:
+        with open("/proc/mounts") as f:
+            for line in f:
+                p = line.split()
+                if len(p) > 1 and p[0] == dev:
+                    return p[1].replace("\\040", " ")
+    except OSError:
+        pass
+    return ""
+
+
+def system_check(args):
+    """controllo del sistema contro la release: la scheda nello slot 2 se ha ZyperOS, altrimenti quella in uso. Solo letture."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, here)
+    import syscheck as sc
+    mine = []
+    try:
+        target = "slot2" if "slot2" in args else "this"
+        if target == "slot2":
+            if not all(os.path.exists(DST + "p%d" % i) for i in (1, 2, 3)):
+                raise Fail("NOZY", "sulla scheda nello slot 2 non c'e' ZyperOS")
+            data, own = mounted_at(DST + "p3", "exfat", "/tmp/zmchk-data")
+            if own:
+                mine.append(data)
+        if target == "this":
+            data, dev = SD, SRC
+            root = "p4" if "root=%sp4" % SRC in rd("/proc/cmdline", "") else "p2"
+            roots, order = [SRC + root], ("b",) if root == "p4" else ("a",)
+        else:
+            dev = DST
+            roots, order = [DST + "p2", DST + "p4"], ("a", "b")
+        version = rd(os.path.join(data, "ZyperOS", "VERSION"), "").strip()
+        if not re.fullmatch(r"[0-9][0-9A-Za-z.\-]*", version or ""):
+            raise Fail("NOZY", "non trovo ZyperOS su questa scheda")
+        out("TSTART sys", target, version)
+        try:
+            system, folder = sc.load_manifests(version, here)
+        except (OSError, ValueError) as e:
+            raise Fail("NOLIST", "manca l'elenco della versione %s (serve internet): %s" % (version, e))
+        boot, own = mounted_at(dev + "p1", "vfat", "/tmp/zmchk-boot")
+        if own:
+            mine.append(boot)
+        roots = [r for r in roots if os.path.exists(r)]
+        boots = [os.path.join(boot, d) for d in order if os.path.isdir(os.path.join(boot, d))]
+        out("TPH sys")
+        last = [0.0]
+
+        def prog(a, b):
+            if time.time() - last[0] > 0.25:
+                last[0] = time.time()
+                out("TP", a, b)
+        verdict, mods, bad = sc.check(roots, boots, data, system, folder, prog)
+        out("TSYS", verdict, version, ",".join(mods) or "-", len(bad), "|".join(bad[:4]) or "-")
+        out("DONE")
+    except Fail as e:
+        out("ERR", e.code, str(e))
+        raise SystemExit(2)
+    finally:
+        for m in mine:
+            subprocess.run(["umount", m], capture_output=True)
+
+
+def bench_cmd(args):
+    """prova di velocita': file temporaneo sulla scheda scelta (poi cancellato); senza file system solo lettura grezza"""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import bench as bn
+    slot2 = "slot2" in args
+    mine, guard = "", None
+    last = [0.0]
+
+    def prog(a, b):
+        if a >= b or time.time() - last[0] > 0.25:
+            last[0] = time.time()
+            out("TP", a, b)
+
+    def phase(p):
+        out("TPH", p)
+    try:
+        out("TSTART bench", "slot2" if slot2 else "this")
+        folder, raw = SD, ""
+        if slot2:
+            if not os.path.exists(DST) or dev_sectors(DST) <= 0:
+                raise Fail("NODEV", "nessuna scheda nello slot 2")
+            folder, raw = "", DST
+            part = next((DST + p for p in ("p3", "p1") if os.path.exists(DST + p)), "")
+            if part:
+                folder = mounts_of_dev(part)
+                if not folder:
+                    tmp = "/tmp/zmbench"
+                    os.makedirs(tmp, exist_ok=True)
+                    if subprocess.run(["mount", "-o", "noatime", part, tmp], capture_output=True).returncode == 0:
+                        folder = mine = tmp
+        size = 0
+        if folder:
+            v = os.statvfs(folder)
+            size = min(bn.SIZE, v.f_bavail * v.f_frsize - (64 << 20))
+        if size >= (32 << 20):
+            w, r = bn.file_bench(folder, size, phase, prog)
+        elif raw:
+            w, r = 0.0, bn.raw_read_bench(raw, min(bn.SIZE, dev_sectors(DST) * SECTOR), phase, prog)
+        else:
+            raise Fail("FULL", "non c'e' spazio per la prova")
+        out("TBENCH %.1f %.1f" % (w, r))
+        out("DONE")
+    except Fail as e:
+        out("ERR", e.code, str(e))
+        raise SystemExit(2)
+    except Exception as e:
+        out("ERR", io_code(e), repr(e))
+        raise SystemExit(2)
+    finally:
+        if mine:
+            subprocess.run(["sync"])
+            subprocess.run(["umount", mine], capture_output=True)
+
+
+def captest(args):
+    """prova della capacita' della scheda nello slot 2: quick (non distruttiva) o full (cancella tutto, richiede --erase)"""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # con -I la cartella dello script non e' nel percorso
+    name = rd("/sys/block/%s/device/name" % os.path.basename(DST), "?").replace(" ", "_") or "?"
+    if "--info" in args:
+        ds = dev_sectors(DST)
+        out("TINFO", ds if os.path.exists(DST) else 0, name, real_bytes_marked(ds) if ds > 0 else 0)
+        return
+    mode = args[args.index("--mode") + 1] if "--mode" in args else ""
+    guard = None
+    try:
+        if "--fix" in args:
+            fix_real(args)
+            return
+        if mode not in ("quick", "full"):
+            raise Fail("USAGE", "modo non valido")
+        if mode == "full" and "--erase" not in args:
+            raise Fail("USAGE", "la prova completa cancella tutto: serve --erase")
+        dst_sectors = int(args[args.index("--dst-sectors") + 1])
+        test_checks(dst_sectors)
+        guard = Guardian()
+        guard.start()
+        free_dst()
+        import captest as ct
+        claimed = dst_sectors * SECTOR
+        out("TSTART", mode, claimed, name)
+        last = [0.0]
+
+        def emit(line):
+            if line.startswith("TP "):   # al massimo 4 righe al secondo
+                now = time.time()
+                parts = line.split()
+                if now - last[0] < 0.25 and parts[1] != parts[2]:
+                    return
+                last[0] = now
+            out(line)
+
+        dev = ct.FdDev(DST)
+        try:
+            res = ct.run_test(dev, claimed, mode, emit)
+        finally:
+            dev.close()
+        if mode == "full" and res.verdict == "fake":   # solo per le schede false: quelle a posto non ricevono niente di piu' di quello che avevano
+            try:
+                write_marker_block(ct.marker_encode(claimed, res.real, "full"))
+            except OSError:
+                pass
+        subprocess.run(["blockdev", "--flushbufs", DST], capture_output=True)
+        out(res.line())
+        out("DONE")
+    except Fail as e:
+        out("ERR", e.code, str(e))
+        raise SystemExit(2)
+    except Exception as e:
+        out("ERR", io_code(e), repr(e))
+        raise SystemExit(2)
+    finally:
+        if guard:
+            guard.stop.set()
+
+
+def cancel(*_):
+    """B sulla schermata di una prova: si esce passando dai finally (file cancellati, blocchi rimessi, schede smontate)"""
+    import signal
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)   # un secondo annulla non interrompe la pulizia
+    raise Fail("CANCEL", "annullato")
+
+
 def main():
     global _log
     try:
+        if os.path.exists(LOG) and os.path.getsize(LOG) > LOG_MAX:
+            os.replace(LOG, LOG + ".1")
         _log = open(LOG, "a")
     except OSError:
         _log = None
     import signal
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)   # se la schermata si chiude, il lavoro non si interrompe a meta'
-    if len(sys.argv) < 2 or sys.argv[1] not in ("scan", "run"):
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    if len(sys.argv) > 1 and (sys.argv[1] in ("syscheck", "bench") or (sys.argv[1] == "captest" and "--fix" not in sys.argv)):
+        signal.signal(signal.SIGTERM, cancel)   # le prove si possono annullare; la migrazione no   # se la schermata si chiude, il lavoro non si interrompe a meta'
+    if len(sys.argv) < 2 or sys.argv[1] not in ("scan", "run", "captest", "syscheck", "bench"):
         print(__doc__)
         return 1
     out("#", time.strftime("%Y-%m-%d %H:%M:%S"), " ".join(sys.argv[1:]))
     if sys.argv[1] == "scan":
         scan(sys.argv[2:])
+    elif sys.argv[1] == "captest":
+        captest(sys.argv[2:])
+    elif sys.argv[1] == "syscheck":
+        system_check(sys.argv[2:])
+    elif sys.argv[1] == "bench":
+        bench_cmd(sys.argv[2:])
     else:
         run(sys.argv[2:])
     return 0

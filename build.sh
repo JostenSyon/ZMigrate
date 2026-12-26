@@ -16,7 +16,7 @@ import sys, zipfile
 ver = sys.argv[1]
 out = f"dist/zmigrate-{ver}.zip"
 files = [("ZMigrate.sh", "ZMigrate.sh", 0o755), ("build/migrate-ui", "zmigrate/migrate-ui", 0o755), ("icon.png", "zmigrate/icon.png", 0o644)]
-for n in ("version.txt", "migrate_worker.py", "zy_look.py", "make_icon.py"):
+for n in ("version.txt", "migrate_worker.py", "captest.py", "syscheck.py", "bench.py", "fastcopy.py", "zy-r36s-1.1.2-system.txt", "zy-r36s-1.1.2-update.txt", "zy_look.py", "make_icon.py"):
     files.append((f"migrate/{n}", f"zmigrate/{n}", 0o644))
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
     for src, dst, mode in files:
